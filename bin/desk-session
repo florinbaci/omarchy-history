@@ -1,0 +1,369 @@
+#!/usr/bin/env python3
+"""desk-session - bring the desktop back after a reboot: same apps, same
+workspaces, same screens (brave on 1, chromium on 2, foot+herdr on 15 ...).
+
+  desk-session run            at login (Hyprland autostart): restore, then keep saving
+  desk-session watch          only keep saving (no restore)
+  desk-session save           save the layout now
+  desk-session show           what would come back
+  desk-session restore [-n]   restore now (-n: only print the plan)
+
+Saving: Hyprland's event socket marks the layout dirty on every window
+open/close/move; it is written once it has stayed the same for 30 s. A shutdown
+closes everything within seconds, so it never overwrites a good layout, and an
+empty desktop is never saved. Snapshots: ~/.local/state/history/.
+
+Restoring: each app is started ONCE (windows sharing a process are one app:
+Brave restores its own windows and tabs), in order of its workspace, waiting
+for its windows before the next (at most 25 s: a slow app doesn't hold up the
+rest). Then every window is moved to its saved workspace and screen; windows of
+slow apps (browsers waiting for the keyring) are moved when they appear, for up
+to 5 minutes. Only then does saving start again, so a half-restored desktop
+never replaces the good layout. Apps already running are not started again.
+Contents (tabs, chats, terminal panes) are each app's own job.
+"""
+import json, os, shlex, socket, subprocess, sys, time
+from datetime import datetime
+
+STATE = os.path.expanduser("~/.local/state/history")
+LATEST = os.path.join(STATE, "session.json")
+HISTORY = os.path.join(STATE, "sessions")
+KEEP = 30                 # snapshots kept in history
+STABLE_S = 30             # layout must stay unchanged this long to be saved
+WAIT_WINDOW_S = 25        # per app, max wait for its windows before starting the next
+LATE_S = 300              # after that, keep placing windows that turn up late
+# A terminal whose shell runs one of these gets it started again inside.
+TERMINAL_CLASSES = {"foot", "Alacritty", "kitty", "com.mitchellh.ghostty"}
+INNER_ALLOW = {"herdr", "tmux", "btop", "yazi", "nvim", "lazygit", "htop"}
+SKIP_CLASSES = set()
+
+
+def log(msg):
+    line = f"{datetime.now():%Y-%m-%d %H:%M:%S} {msg}"
+    print(line, flush=True)
+    if not sys.stdout.isatty():
+        try:
+            os.makedirs(STATE, exist_ok=True)
+            with open(os.path.join(STATE, "desk-session.log"), "a") as f:
+                f.write(line + "\n")
+        except OSError:
+            pass
+
+
+def hypr(*args):
+    r = subprocess.run(["hyprctl", *args], capture_output=True, text=True, timeout=10)
+    return r.stdout
+
+
+def clients():
+    try:
+        return json.loads(hypr("clients", "-j") or "[]")
+    except json.JSONDecodeError:
+        return []
+
+
+def proc_argv(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return [a.decode(errors="replace") for a in f.read().split(b"\0") if a]
+    except OSError:
+        return []
+
+
+def proc_cwd(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+
+
+def children(pid):
+    try:
+        with open(f"/proc/{pid}/task/{pid}/children") as f:
+            return [int(p) for p in f.read().split()]
+    except OSError:
+        return []
+
+
+def inner_program(term_pid):
+    """terminal -> (shell ->) program: the program, if it's one we restart."""
+    for prog in children(term_pid):
+        argv = proc_argv(prog)
+        if argv and os.path.basename(argv[0]) in INNER_ALLOW:
+            return {"argv": argv, "cwd": proc_cwd(prog)}
+    for shell in children(term_pid):
+        for prog in children(shell):
+            argv = proc_argv(prog)
+            if argv and os.path.basename(argv[0]) in INNER_ALLOW:
+                return {"argv": argv, "cwd": proc_cwd(prog)}
+    return None
+
+
+# ---- save -------------------------------------------------------------------
+
+def snapshot():
+    wins = []
+    for c in clients():
+        ws = c.get("workspace") or {}
+        wid = ws.get("id", -1)
+        if wid <= 0 or c.get("floating") or not c.get("mapped", True):
+            continue                      # special/scratchpad workspaces, dialogs
+        if c.get("class") in SKIP_CLASSES:
+            continue
+        pid = c.get("pid", -1)
+        argv = proc_argv(pid)
+        if not argv:
+            continue
+        w = {"class": c.get("class", ""), "title": c.get("title", ""),
+             "workspace": wid, "monitor": c.get("monitor"),
+             "pid": pid, "argv": argv, "cwd": proc_cwd(pid)}
+        mons = {m["id"]: m["name"] for m in json.loads(hypr("monitors", "-j") or "[]")}
+        w["monitor"] = mons.get(c.get("monitor"), c.get("monitor"))
+        if w["class"] in TERMINAL_CLASSES:
+            w["inner"] = inner_program(pid)
+        wins.append(w)
+    wins.sort(key=lambda w: (w["workspace"], w["class"]))
+    return {"saved_at": datetime.now().isoformat(timespec="seconds"), "windows": wins}
+
+
+def layout_key(snap):
+    return [(w["class"], w["workspace"], w["monitor"], w["pid"]) for w in snap["windows"]]
+
+
+def save(snap):
+    if not snap["windows"]:
+        return False                       # never save an empty desktop
+    os.makedirs(HISTORY, exist_ok=True, mode=0o700)
+    tmp = LATEST + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(snap, f, indent=1)
+    os.replace(tmp, LATEST)
+    hist = os.path.join(HISTORY, datetime.now().strftime("%Y%m%d-%H%M%S") + ".json")
+    with open(hist, "w") as f:
+        json.dump(snap, f, indent=1)
+    old = sorted(os.listdir(HISTORY))[:-KEEP]
+    for name in old:
+        os.remove(os.path.join(HISTORY, name))
+    return True
+
+
+def load():
+    try:
+        with open(LATEST) as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+# ---- restore ----------------------------------------------------------------
+
+def sig_saved(w):
+    """What makes two windows 'the same app': the class, and for a terminal
+    also the program running in it (herdr vs btop vs a plain shell)."""
+    if w["class"] in TERMINAL_CLASSES:
+        inner = w.get("inner")
+        return (w["class"], os.path.basename(inner["argv"][0]) if inner else "")
+    return (w["class"], "")
+
+
+def sig_live(c):
+    if c.get("class") in TERMINAL_CLASSES:
+        inner = inner_program(c.get("pid", -1))
+        return (c["class"], os.path.basename(inner["argv"][0]) if inner else "")
+    return (c.get("class"), "")
+
+
+def plan(snap):
+    """Group saved windows into launches: one per saved process, in workspace order."""
+    apps = {}
+    for w in snap["windows"]:
+        if w["class"] in TERMINAL_CLASSES:
+            key = ("term", w["workspace"], w["pid"])
+        else:
+            key = ("app", w["pid"])
+        a = apps.setdefault(key, {"class": w["class"], "argv": w["argv"], "cwd": w["cwd"],
+                                  "inner": w.get("inner"), "windows": []})
+        a["windows"].append(w)
+    out = list(apps.values())
+    out.sort(key=lambda a: min(w["workspace"] for w in a["windows"]))
+    return out
+
+
+def launch_argv(a):
+    argv = list(a["argv"])
+    if a["class"] in TERMINAL_CLASSES and a.get("inner"):
+        inner = a["inner"]
+        base = os.path.basename(argv[0])
+        if base == "foot":
+            argv = [argv[0], f"--working-directory={inner.get('cwd') or a['cwd'] or os.path.expanduser('~')}"]
+            argv += inner["argv"]
+        else:
+            argv = argv + ["-e"] + inner["argv"]
+    return argv
+
+
+def restore(dry=False):
+    snap = load()
+    if not snap:
+        log("nothing saved yet")
+        return
+    # How many windows of each app are missing. Filmstrip renumbers workspaces,
+    # so "already there" is judged by count per app, never by workspace number.
+    saved_n, running_n = {}, {}
+    for w in snap["windows"]:
+        saved_n[sig_saved(w)] = saved_n.get(sig_saved(w), 0) + 1
+    for c in clients():
+        running_n[sig_live(c)] = running_n.get(sig_live(c), 0) + 1
+    missing = {k: max(0, v - running_n.get(k, 0)) for k, v in saved_n.items()}
+    log(f"restoring layout saved {snap['saved_at']} ({len(snap['windows'])} windows)")
+    for a in plan(snap):
+        want = len(a["windows"])
+        ws = ", ".join(f"{w['workspace']}@{w['monitor']}" for w in a["windows"])
+        argv = launch_argv(a)
+        sig = sig_saved(a["windows"][0])
+        if missing.get(sig, 0) <= 0 or (a["class"] not in TERMINAL_CLASSES
+                                        and running_n.get(sig, 0) > 0):
+            log(f"  {a['class']}: already running -> {ws}")
+            continue
+        missing[sig] -= want
+        log(f"  {a['class']}: start {shlex.join(argv)[:120]} -> {ws}")
+        if dry:
+            continue
+        # New windows open on the focused screen and Filmstrip puts each on the
+        # next empty workspace there: focusing the saved screen first, and
+        # starting apps in saved order, rebuilds the order.
+        mon = a["windows"][0].get("monitor")
+        if mon:
+            hypr("dispatch", "focusmonitor", str(mon))
+        before = {c["address"] for c in clients()}
+        subprocess.Popen(["uwsm-app", "--", *argv], cwd=a["cwd"] or os.path.expanduser("~"),
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+        deadline = time.time() + WAIT_WINDOW_S
+        new = []
+        while time.time() < deadline:
+            new = [c for c in clients() if c["address"] not in before and c.get("class") == a["class"]]
+            if len(new) >= want:
+                break
+            time.sleep(0.5)
+        else:
+            log(f"    only {len(new)}/{want} window(s) after {WAIT_WINDOW_S}s, going on")
+        time.sleep(1.0)        # let Filmstrip place it before the next app opens
+    if dry:
+        return
+    time.sleep(2)
+    taken = set()
+    left = place(snap["windows"], taken)
+    deadline = time.time() + LATE_S
+    if left:
+        log(f"  waiting up to {LATE_S // 60} min for: {', '.join(w['class'] for w in left)}")
+    while left and time.time() < deadline:
+        time.sleep(2)
+        if any(not taken_by(c, taken) and any(c["class"] == w["class"] for w in left) for c in clients()):
+            time.sleep(1.5)    # let the app open all its windows and Filmstrip settle
+            left = place(left, taken, quiet=True)
+    for w in left:
+        log(f"  {w['class']}: no window to put on {w['workspace']} after {LATE_S // 60} min")
+
+
+def taken_by(c, taken):
+    return c["address"] in taken
+
+
+def place(windows, taken, quiet=False):
+    """Move each saved window's live match to its saved workspace and screen.
+    Returns the saved windows that have no live window yet."""
+    live = [c for c in clients() if (c.get("workspace") or {}).get("id", -1) > 0 and not c.get("floating")]
+    left = []
+    for w in windows:
+        cands = [c for c in live if c["class"] == w["class"] and c["address"] not in taken
+                 and (w["class"] not in TERMINAL_CLASSES or sig_live(c) == sig_saved(w))]
+        if not cands:
+            left.append(w)
+            continue
+        # Same title first (Brave reopens the same tabs), else the first one.
+        best = next((c for c in cands if c.get("title") == w["title"]), cands[0])
+        taken.add(best["address"])
+        cmds = [f"dispatch movetoworkspacesilent {w['workspace']},address:{best['address']}"]
+        if w.get("monitor"):
+            cmds.append(f"dispatch moveworkspacetomonitor {w['workspace']} {w['monitor']}")
+        hypr("--batch", " ; ".join(cmds))
+        if quiet:
+            log(f"  {w['class']}: turned up late, put on {w['workspace']}")
+    if not quiet:
+        log(f"windows placed ({len(windows) - len(left)} of {len(windows)})")
+    return left
+
+
+# ---- watch ------------------------------------------------------------------
+
+def watch():
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    path = f"{os.environ.get('XDG_RUNTIME_DIR')}/hypr/{sig}/.socket2.sock"
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(path)
+    s.settimeout(5)
+    triggers = ("openwindow", "closewindow", "movewindow", "moveworkspace",
+                "changefloatingmode", "monitoradded", "monitorremoved")
+    changed_at, saved_key, buf = None, None, b""
+    cur = load()
+    if cur:
+        saved_key = layout_key(cur)
+    changed_at = time.time()             # check once after start
+    log("watching")
+    while True:
+        try:
+            data = s.recv(65536)
+            if not data:
+                log("hyprland socket closed")
+                return
+            buf += data
+            *lines, buf = buf.split(b"\n")
+            if any(l.split(b">>")[0].decode(errors="replace").startswith(triggers) for l in lines):
+                changed_at = time.time()
+        except socket.timeout:
+            pass
+        if changed_at and time.time() - changed_at >= STABLE_S:
+            changed_at = None
+            snap = snapshot()
+            key = layout_key(snap)
+            if key != saved_key and save(snap):
+                saved_key = key
+                log(f"saved {len(snap['windows'])} windows")
+
+
+def show():
+    snap = load()
+    if not snap:
+        print("nothing saved yet"); return
+    print(f"saved {snap['saved_at']}:")
+    for a in plan(snap):
+        ws = ", ".join(f"{w['workspace']} ({w['monitor']})" for w in a["windows"])
+        inner = f" + {os.path.basename(a['inner']['argv'][0])}" if a.get("inner") else ""
+        print(f"  workspace {ws}: {a['class']}{inner}")
+
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "show"
+    if cmd == "run":
+        time.sleep(4)                     # let the shell (Filmstrip) come up
+        try:
+            restore()
+        except Exception as e:
+            log(f"restore failed: {e}")
+        watch()
+    elif cmd == "watch":
+        watch()
+    elif cmd == "save":
+        snap = snapshot()
+        print("saved" if save(snap) else "nothing to save"); show()
+    elif cmd == "restore":
+        restore(dry="-n" in sys.argv)
+    elif cmd == "show":
+        show()
+    else:
+        print(__doc__.strip())
+
+
+if __name__ == "__main__":
+    main()

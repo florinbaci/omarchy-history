@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""hist - find something you saw before and open it again.
+
+  hist thermostat html page      pick from matches (fzf), Enter opens it
+  hist -p paradise lost video    just print the matches
+  hist --status                  is the history still being saved?
+  hist --json [words]            for the Omarchy panel (no words: recent)
+
+Matches similar spellings (thermostat ~ termostat) over title, YouTube channel
+and description, and the URL. Words like video/yt/youtube or artifact/html/page
+prefer that kind of result. Folders you saved work in (video projects, 3D models,
+documents) are found too: by folder, file name or app. Enter opens the folder.
+Files anywhere in your home are found by name (plocate) and by what is inside them
+(Recoll, ~/.config/recoll); words like pdf/docx/stl/photo keep only that type.
+"""
+import os, shutil, subprocess, sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+import workfiles  # noqa: E402
+import filesearch  # noqa: E402
+from historydb import psql, DbError, NotSetUp  # noqa: E402
+# These words ask for something seen on the web; then work folders come after it.
+WEB_WORDS = {"yt", "youtube", "artifact", "artifacts", "html", "page", "pagina"}
+# These ask for a file; then files come first. Type words (pdf, stl) also filter.
+FILE_WORDS = {"file", "files", "fisier", "fisierul", "folder", "document", *filesearch.TYPE_WORDS}
+HINTS = {"video": "youtube", "videos": "youtube", "yt": "youtube", "youtube": "youtube",
+         "clip": "youtube", "artifact": "artifact", "artifacts": "artifact",
+         "html": "artifact", "page": "artifact", "pagina": "artifact"}
+STOP = set("""the a an of for to in on at and or with about that this from my i
+was saw watched seen some one de la si cu pe din un o cel care despre""".split())
+ICON = {"youtube": "▶", "artifact": "◆", "web": "·", "work": "■", "app": "□"}
+
+SEARCH_SQL = r"""
+set pg_trgm.word_similarity_threshold = 0.5;
+with w as (
+  select distinct t from regexp_split_to_table(lower(unaccent(:'q')), '\s+') t
+  where length(t) >= 3),
+s as (
+  select p.*,
+    (select coalesce(sum(greatest(word_similarity(w.t, p.search_text),
+                                  word_similarity(w.t, lower(p.url)))), 0) from w)
+      / greatest((select count(*) from w), 1) as sc
+  from page p
+  where exists (select 1 from w where w.t <% p.search_text or w.t <% lower(p.url))),
+ranked as (
+  select distinct on (lower(coalesce(nullif(title, ''), url)), split_part(url, '/', 3))
+    url, kind, last_seen, coalesce(nullif(title, ''), url) as title, channel, visits,
+    sc + case when kind = any(string_to_array(:'hints', ',')) then 0.5 else 0 end as score
+  from s
+  order by lower(coalesce(nullif(title, ''), url)), split_part(url, '/', 3),
+           length(url), last_seen desc)
+select url, kind, to_char(last_seen, 'YYYY-MM-DD'),
+       title, coalesce(channel, ''), visits
+from ranked
+order by score desc, last_seen desc
+limit 40;
+"""
+
+
+RECENT_SQL = r"""
+select url, kind, to_char(last_seen, 'YYYY-MM-DD'),
+       title, coalesce(channel, ''), visits from (
+  select distinct on (lower(coalesce(nullif(title, ''), url)), split_part(url, '/', 3))
+    url, kind, last_seen, coalesce(nullif(title, ''), url) as title, channel, visits
+  from page
+  where last_seen > now() - interval '14 days'
+    and url !~ '^https?://(www\.)?google\.[a-z.]+/(search|url)'
+  order by lower(coalesce(nullif(title, ''), url)), split_part(url, '/', 3), last_seen desc) r
+order by last_seen desc limit 40;
+"""
+
+
+def status():
+    out = psql("""select to_char(max(at) filter (where ok), 'YYYY-MM-DD HH24:MI'),
+       extract(epoch from now() - max(at) filter (where ok))::int,
+       (select note from run order by at desc limit 1),
+       (select ok from run order by at desc limit 1),
+       (select count(*) from visit), (select count(*) from page where kind='youtube'),
+       (select count(*) from page where kind='youtube' and enriched_at is null),
+       (select min(visited_at)::date from visit)
+       from run;""").strip().split("\t")
+    last, age, note, ok, nvis, nyt, todo, since = out
+    age = int(age or 10**9)
+    ago = f"{age // 60} min ago" if age < 7200 else f"{age // 3600} h ago"
+    print(f"last saved: {last} ({ago})" + ("" if ok == "t" else f" - LAST RUN FAILED: {note}"))
+    print(f"{nvis} visits since {since}, {nyt} YouTube videos ({todo} still waiting for a description)")
+    bad = workfiles.recorder_problem()
+    if bad:
+        print(f"WARNING: {bad}")
+    if age > 2 * 86400:
+        print("WARNING: nothing saved for more than 2 days - history older than 90 days is being lost")
+    if bad or age > 2 * 86400:
+        sys.exit(2)
+
+
+def parse(words):
+    hints, terms = set(), []
+    for w in " ".join(words).lower().split():
+        if w in HINTS:
+            hints.add(HINTS[w])
+        elif w not in STOP:
+            terms.append(w)
+    return terms, hints
+
+
+def search(terms, hints):
+    return [l.split("\t") for l in psql(SEARCH_SQL, q=" ".join(terms),
+                                         hints=",".join(sorted(hints)) or "-").splitlines() if l]
+
+
+def web_first(words):
+    return bool(WEB_WORDS & set(" ".join(words).lower().split()))
+
+
+def as_json(words):
+    import json
+    from datetime import datetime
+    from urllib.parse import urlsplit
+    out = {"ok": True, "error": "", "recent": False, "results": []}
+    terms, hints = parse(words)
+    web, work, files = [], [], []
+    try:
+        found = workfiles.search(terms) if terms else [] if words else workfiles.recent()
+        work = [{"url": f["dir"], "kind": "work", "title": f["title"][:200], "where": f["where"][:300],
+                 "app": f["app"], "count": len(f["files"]), "matched": ", ".join(f["matched"][:3])[:200],
+                 "day": datetime.fromtimestamp(f["at"]).strftime("%Y-%m-%d")} for f in found]
+        if terms or not words:
+            work += [{"kind": "app", **a} for a in workfiles.apps(terms)]
+    except Exception as e:   # never let the work list take the web search down with it
+        out["warning"] = f"work files: {type(e).__name__}: {e}"[:200]
+    try:
+        if terms:
+            plain_words = [w for w in " ".join(words).lower().split() if w not in STOP]
+            words_for_files = [w for w in plain_words if w not in FILE_WORDS - set(filesearch.TYPE_WORDS)]
+            for f in filesearch.search(words_for_files, skip={w["url"] for w in work}):
+                files.append({"url": f["url"], "kind": "file", "title": f["title"][:200],
+                              "where": f["where"][:300], "folder": f["folder"], "why": f["why"],
+                              "snippet": f["snippet"][:200],
+                              "day": datetime.fromtimestamp(f["at"]).strftime("%Y-%m-%d")})
+    except Exception as e:   # same: files missing never hides the rest
+        out["warning"] = f"files: {type(e).__name__}: {e}"[:200]
+    try:
+        if terms:
+            rows = search(terms, hints)
+        else:
+            rows = [l.split("\t") for l in psql(RECENT_SQL).splitlines() if l]
+            out["recent"] = True
+            if words and hints:          # only "video" / "artifact": recent of that kind
+                rows = [r for r in rows if r[1] in hints]
+        for url, kind, day, title, channel, visits in rows:
+            web.append({"url": url, "kind": kind, "day": day, "title": title[:200],
+                        "channel": channel[:100],
+                        "host": (urlsplit(url).hostname or "").removeprefix("www.")})
+    except NotSetUp as e:
+        out = {"ok": False, "setup": True, "error": str(e), "recent": False, "results": []}
+    except Exception as e:
+        msg = str(e).splitlines()[0] if isinstance(e, DbError) else f"{type(e).__name__}: {e}"[:200]
+        if work:                         # show what we have, and say what is missing
+            out["warning"] = msg
+        else:
+            out = {"ok": False, "error": msg, "recent": False, "results": []}
+    if out["ok"]:
+        said = set(" ".join(words).lower().split())
+        if said & FILE_WORDS:
+            out["results"] = files + work + web
+        elif web_first(words):
+            out["results"] = web + work + files
+        else:
+            out["results"] = work + web + files
+    print(json.dumps(out, ensure_ascii=False))
+
+
+def main():
+    try:
+        _main()
+    except NotSetUp as e:
+        here = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+        sys.exit(f"hist: {e}. Run: {here}/install.sh")
+    except DbError as e:
+        sys.exit(f"hist: {e}")
+
+
+def _main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip()); return
+    if argv[0] == "--status":
+        status(); return
+    if argv[0] == "--json":
+        as_json([w for w in argv[1:] if w.strip()]); return
+    plain = argv[0] == "-p"
+    words = [w for w in (argv[1:] if plain else argv)]
+    terms, hints = parse(words)
+    if not terms:
+        sys.exit("hist: say a bit more about what it was")
+    from datetime import datetime
+    rows = search(terms, hints)
+    work = [f"{f['dir']}\t{datetime.fromtimestamp(f['at']):%Y-%m-%d}  {ICON['work']}  {f['title'][:90]}"
+            f"  — {f['where']}" for f in workfiles.search(terms)]
+    work += [f"{a['url']}\t{a['day']}  {ICON['app']}  {a['title'][:90]}" + (f"  — {a['app']}" if a["app"] else "")
+             for a in workfiles.apps(terms)]
+    if not rows and not work:
+        sys.exit("hist: nothing found")
+    lines = []
+    for url, kind, day, title, channel, visits in rows:
+        extra = f"  — {channel}" if channel else ""
+        lines.append(f"{url}\t{day}  {ICON.get(kind, '·')}  {title[:90]}{extra}")
+    lines = lines + work if web_first(words) else work + lines
+    if plain or not sys.stdout.isatty():
+        for l in lines:
+            url, shown = l.split("\t", 1)
+            print(f"{shown}\n      {url}")
+        return
+    if not shutil.which("fzf"):
+        for l in lines:
+            url, shown = l.split("\t", 1)
+            print(f"{shown}\n      {url}")
+        return
+    r = subprocess.run(["fzf", "--delimiter=\t", "--with-nth=2", "--no-sort",
+                        "--prompt=history> ", "--header=Enter opens it"],
+                       input="\n".join(lines), text=True, stdout=subprocess.PIPE)
+    if r.returncode == 0 and r.stdout.strip():
+        url = r.stdout.split("\t", 1)[0]
+        cmd = ["gtk-launch", url[4:]] if url.startswith("app:") else ["xdg-open", url]
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+        print(f"opened {url}")
+
+
+if __name__ == "__main__":
+    main()

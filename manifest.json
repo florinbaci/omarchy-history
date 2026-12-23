@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.florinbaci.history",
+  "name": "History",
+  "version": "0.1.0",
+  "author": "florinbaci",
+  "license": "MIT",
+  "description": "Find a page, YouTube video or Claude artifact you saw before from a few words, and open it again. Keeps your browser history beyond the browsers' 90 days in a local Postgres database. Optional: bring your apps back on their workspaces after a reboot.",
+  "homepage": "https://github.com/florinbaci/omarchy-history",
+  "repository": "https://github.com/florinbaci/omarchy-history",
+  "kinds": ["overlay"],
+  "entryPoints": { "overlay": "History.qml" }
+}

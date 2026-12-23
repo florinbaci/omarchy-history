@@ -1,0 +1,368 @@
+#!/usr/bin/env python3
+"""worklog: a timeline of work done in desktop apps (History plugin).
+
+  worklog run          record window titles and saved work files (started at login)
+  worklog find WORDS   where is it? searches saves, titles and the apps' own recent lists
+  worklog today [DAY]  the timeline of one day (default today, or YYYY-MM-DD)
+  worklog status       is it recording?
+
+Everything stays on this PC, in ~/.local/state/history/work/ (one JSONL file per day).
+Nothing is moved or changed: it only notes what was focused and what was saved.
+"""
+import datetime as dt
+import json
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from workfiles import HOME, STATE, is_work, kdenlive_recent, records, xbel_recent  # noqa: E402
+
+BEAT = STATE / "heartbeat"
+IDLE_MIN = 5  # no keyboard or mouse for this long: you're away, stop counting
+BROWSERS = {"brave-browser", "chromium", "google-chrome", "firefox", "vivaldi-stable", "microsoft-edge"}
+
+
+def now():
+    return dt.datetime.now().astimezone()
+
+
+def day_file(d=None):
+    return STATE / f"{(d or now().date()).isoformat()}.jsonl"
+
+
+_lock = threading.Lock()
+
+
+def write(rec):
+    STATE.mkdir(parents=True, exist_ok=True)
+    os.chmod(STATE, 0o700)
+    with _lock, open(day_file(), "a") as f:
+        f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    BEAT.touch()
+
+
+# ---------------------------------------------------------------- recording
+
+class Focus:
+    """The focused window, as one open segment: app + title from start until now."""
+
+    def __init__(self):
+        self.cls = self.title = self.addr = None
+        self.start = None
+        self.away = False
+        self.lock = threading.RLock()
+
+    def close(self, end=None):
+        with self.lock:
+            if self.cls and self.start:
+                end = end or now()
+                secs = (end - self.start).total_seconds()
+                if secs >= 3:  # alt-tabbing past a window isn't working in it
+                    write({"t": "focus", "start": self.start.isoformat(timespec="seconds"),
+                           "end": end.isoformat(timespec="seconds"), "secs": int(secs),
+                           "class": self.cls, "title": self.title})
+            self.start = None
+
+    def set(self, cls, title, addr=None):
+        with self.lock:
+            if (cls, title) == (self.cls, self.title) and self.start:
+                return
+            self.close()
+            self.cls, self.title = cls or None, title or ""
+            if addr:
+                self.addr = addr
+            # empty class = lock screen / nothing focused
+            self.start = now() if cls and not self.away else None
+
+    def idle(self, away):
+        with self.lock:
+            if away:
+                self.close(now() - dt.timedelta(minutes=IDLE_MIN))
+            elif self.cls and not self.start:
+                self.start = now()
+            self.away = away
+
+
+focus = Focus()
+
+
+def hypr_socket():
+    rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    if not sig:
+        dirs = sorted(Path(rt, "hypr").glob("*/.socket2.sock"), key=lambda p: p.stat().st_mtime)
+        return str(dirs[-1]) if dirs else None
+    return f"{rt}/hypr/{sig}/.socket2.sock"
+
+
+def active_now():
+    try:
+        w = json.loads(subprocess.run(["hyprctl", "activewindow", "-j"], capture_output=True,
+                                      text=True, timeout=5).stdout or "{}")
+        return w.get("class"), w.get("title"), w.get("address", "").removeprefix("0x")
+    except Exception:
+        return None, None, None
+
+
+def watch_titles():
+    while True:
+        path = hypr_socket()
+        try:
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(path)
+            c, t, a = active_now()
+            focus.set(c, t, a)
+            buf = b""
+            while True:
+                chunk = s.recv(65536)
+                if not chunk:
+                    raise ConnectionError("hyprland closed the socket")
+                buf += chunk
+                *lines, buf = buf.split(b"\n")
+                for raw in lines:
+                    ev, _, data = raw.decode("utf-8", "replace").partition(">>")
+                    if ev == "activewindowv2":
+                        focus.addr = data or None
+                    elif ev == "activewindow":
+                        cls, _, title = data.partition(",")
+                        focus.set(cls, title)
+                    elif ev == "windowtitlev2":
+                        addr, _, title = data.partition(",")
+                        if addr == focus.addr:
+                            focus.set(focus.cls, title)
+        except Exception as e:
+            focus.close()
+            print(f"title watcher: {e}; retrying in 10 s", file=sys.stderr, flush=True)
+            time.sleep(10)
+
+
+def watch_idle():
+    """Ask the compositor (ext-idle-notify) to say when there's been no input, over the raw
+    Wayland socket: no library needed. Without it, time is simply counted as before."""
+    def text(v):
+        v = v.encode() + b"\0"
+        return struct.pack("=I", len(v)) + v + b"\0" * (-len(v) % 4)
+
+    while True:
+        try:
+            rt = os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+            s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            s.connect(os.path.join(rt, os.environ.get("WAYLAND_DISPLAY", "wayland-1")))
+
+            def send(obj, op, args):
+                s.sendall(struct.pack("=II", obj, (8 + len(args)) << 16 | op) + args)
+
+            def read(n):
+                out = b""
+                while len(out) < n:
+                    part = s.recv(n - len(out))
+                    if not part:
+                        raise ConnectionError("compositor closed the connection")
+                    out += part
+                return out
+
+            # ids: 1 display, 2 registry, 3 sync, 4 seat, 5 idle notifier, 6 notification
+            send(1, 1, struct.pack("=I", 2))
+            send(1, 0, struct.pack("=I", 3))
+            found = {}
+            while True:
+                obj, head = struct.unpack("=II", read(8))
+                op, body = head & 0xFFFF, read((head >> 16) - 8)
+                if obj == 1 and op == 0:
+                    raise ConnectionError("wayland protocol error")
+                if obj == 2 and op == 0:
+                    name, n = struct.unpack_from("=II", body)
+                    iface = body[8:8 + n - 1].decode()
+                    found.setdefault(iface, (name, struct.unpack_from("=I", body, len(body) - 4)[0]))
+                elif obj == 3:
+                    if "ext_idle_notifier_v1" not in found or "wl_seat" not in found:
+                        print("no idle notifications from this compositor", file=sys.stderr, flush=True)
+                        return
+                    name, ver = found["ext_idle_notifier_v1"]
+                    ver = min(ver, 2)
+                    for new, iface, gname, v in ((4, "wl_seat", found["wl_seat"][0], 1),
+                                                 (5, "ext_idle_notifier_v1", name, ver)):
+                        send(2, 0, struct.pack("=I", gname) + text(iface) + struct.pack("=II", v, new))
+                    # v2 can ignore "stay awake" requests and look at real input only
+                    send(5, 2 if ver == 2 else 1, struct.pack("=III", 6, IDLE_MIN * 60000, 4))
+                elif obj == 6:
+                    focus.idle(op == 0)
+        except Exception as e:
+            focus.idle(False)
+            print(f"idle watcher: {e}; retrying in 30 s", file=sys.stderr, flush=True)
+            time.sleep(30)
+
+
+def watch_saves():
+    roots = [str(p) for p in sorted(HOME.iterdir()) if p.is_dir() and not p.name.startswith(".")]
+    # "create" too: Qt apps (Kdenlive) write a nameless file and only then give it its name,
+    # which is neither a close_write nor a move under that name.
+    cmd = ["inotifywait", "-mrq", "-e", "close_write,moved_to,create", "--format", "%e\t%w%f",
+           "--exclude", r"(/\.|/node_modules|/__pycache__|/venv/|/site-packages)", *roots]
+    recent = {}
+
+    def note(path, how):
+        t = time.time()
+        if t - recent.get(path, 0) < 10:  # apps write a file several times in one save
+            return
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            return
+        if not size:
+            return
+        recent[path] = t
+        name = Path(path).stem.lower()
+        write({"t": "save", "time": now().isoformat(timespec="seconds"), "path": path,
+               "size": size, "how": how, "class": focus.cls, "title": focus.title,
+               "title_has_name": bool(name and focus.title and name in focus.title.lower())})
+
+    while True:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, text=True, errors="replace")
+        for line in p.stdout:
+            ev, _, path = line.rstrip("\n").partition("\t")
+            if not is_work(path):
+                continue
+            if ev.startswith("CREATE"):
+                threading.Timer(3, note, (path, "created")).start()
+            else:
+                note(path, "moved" if "MOVED" in ev else "written")
+        p.wait()
+        print("save watcher stopped; restarting in 10 s", file=sys.stderr, flush=True)
+        time.sleep(10)
+
+
+def beat():
+    while True:
+        BEAT.parent.mkdir(parents=True, exist_ok=True)
+        BEAT.touch()
+        time.sleep(60)
+
+
+def run():
+    lockfile = STATE / "run.pid"
+    STATE.mkdir(parents=True, exist_ok=True)
+    if lockfile.exists():
+        try:
+            old = int(lockfile.read_text())
+            if Path(f"/proc/{old}/cmdline").read_bytes().find(b"worklog") >= 0:
+                print(f"already running (pid {old})")
+                return
+        except Exception:
+            pass
+    lockfile.write_text(str(os.getpid()))
+    for fn in (watch_saves, watch_idle, beat):
+        threading.Thread(target=fn, daemon=True).start()
+    try:
+        watch_titles()
+    finally:
+        focus.close()
+
+
+# ---------------------------------------------------------------- reading
+
+def norm(s):
+    return s.lower().replace("_", " ").replace("-", " ").replace(".", " ").replace("/", " ")
+
+
+def when(path):
+    try:
+        return dt.datetime.fromtimestamp(os.path.getmtime(path)).strftime("%d %b %Y %H:%M")
+    except OSError:
+        return "missing"
+
+
+def find(words):
+    ws = [norm(w) for w in words if w.strip()]
+    if not ws:
+        sys.exit("usage: worklog find WORDS")
+
+    def hit(*texts):
+        hay = norm(" ".join(t or "" for t in texts))
+        return all(w in hay for w in ws)
+
+    seen, rows = set(), []
+    for r in records():
+        if r["t"] == "save" and is_work(r["path"]) and hit(r["path"], r.get("title"), r.get("class")) and r["path"] not in seen:
+            seen.add(r["path"])
+            rows.append((r["time"][:16].replace("T", " "), f"saved from {r.get('class') or '?'}", r["path"]))
+    for src, p in [("Kdenlive recent", p) for p in kdenlive_recent()] + [("recent files", p) for p in xbel_recent()]:
+        if p not in seen and hit(p):
+            seen.add(p)
+            rows.append((when(p), src, p))
+    titles = {}
+    for r in records():
+        if r["t"] == "focus" and r["class"] not in BROWSERS and hit(r["title"], r["class"]):
+            k = (r["class"], r["title"])
+            first, secs = titles.get(k, (r["start"], 0))
+            titles[k] = (min(first, r["start"]), secs + r["secs"])
+    if not rows and not titles:
+        print("nothing found")
+        return
+    def order(row):  # files that still exist first, newest first; gone ones last
+        t = row[0]
+        return (os.path.exists(row[2]), dt.datetime.strptime(t, "%d %b %Y %H:%M") if t[0].isdigit() and " " in t[:3]
+                else dt.datetime.fromisoformat(t) if t[0].isdigit() else dt.datetime.min)
+    for t, src, p in sorted(rows, key=order, reverse=True):
+        print(f"{t:17}  {src:22}  {p.replace(str(HOME), '~')}"
+              + ("" if os.path.exists(p) else "   (gone)"))
+    for (cls, title), (first, secs) in sorted(titles.items(), key=lambda kv: kv[1][0], reverse=True)[:15]:
+        print(f"{first[:16].replace('T', ' '):17}  {'worked in ' + cls:22}  {title}  ({secs // 60} min)")
+
+
+def today(day=None):
+    day = day or now().date().isoformat()
+    recs = list(records({day}))
+    if not recs:
+        print(f"nothing recorded on {day}")
+        return
+    apps = {}
+    for r in recs:
+        if r["t"] == "focus":
+            apps[r["class"]] = apps.get(r["class"], 0) + r["secs"]
+    print(f"{day}: time in each app")
+    for c, s in sorted(apps.items(), key=lambda kv: -kv[1]):
+        print(f"  {s // 3600:2}h{s % 3600 // 60:02}  {c}")
+    print("\ntimeline (focus over 1 min, and every save)")
+    for r in sorted(recs, key=lambda r: r.get("start") or r.get("time")):
+        if r["t"] == "focus" and r["secs"] >= 60:
+            print(f"  {r['start'][11:16]}  {r['secs'] // 60:4} min  {r['class']}: {r['title'][:80]}")
+        elif r["t"] == "save":
+            tag = "" if r.get("title_has_name") else "  [title doesn't name it]"
+            print(f"  {r['time'][11:16]}  saved     {r['path'].replace(str(HOME), '~')}  ({r.get('class')}){tag}")
+
+
+def status():
+    if not BEAT.exists():
+        print("not recording: worklog has never run on this PC")
+        sys.exit(1)
+    age = time.time() - BEAT.stat().st_mtime
+    recs = list(records({now().date().isoformat()}))
+    saves = sum(r["t"] == "save" for r in recs)
+    linked = sum(r["t"] == "save" and r.get("title_has_name") for r in recs)
+    print(f"last heartbeat {int(age)} s ago; today {len(recs) - saves} focus segments, "
+          f"{saves} saves ({linked} where the window title names the file)")
+    if age > 180:
+        print("NOT RECORDING: the heartbeat is old")
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    a = sys.argv[1:]
+    cmd = a[0] if a else "status"
+    if cmd == "run":
+        run()
+    elif cmd == "find":
+        find(a[1:])
+    elif cmd == "today":
+        today(a[1] if len(a) > 1 else None)
+    elif cmd == "status":
+        status()
+    else:
+        print(__doc__)

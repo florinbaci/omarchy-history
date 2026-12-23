@@ -1,0 +1,30 @@
+{
+  "search": "What was it? A few words…",
+  "recent": "Recent",
+  "results": {
+    "one": "%1 match",
+    "other": "%1 matches"
+  },
+  "work": "Work",
+  "apps": "Apps",
+  "web": "Web",
+  "filesSection": "Files",
+  "files": {
+    "one": "%1 file",
+    "other": "%1 files"
+  },
+  "partial": "Some results are missing: %1",
+  "searching": "Searching…",
+  "noMatches": "Nothing found for “%1”",
+  "noMatchesHint": "Try other words, or fewer. Add “video”, “artifact” or “pdf” to narrow it.",
+  "errorTitle": "Can't search the history",
+  "errorHint": "Check: hist --status",
+  "footer": "Enter opens · Esc closes",
+  "footerWork": "Enter opens the folder · Esc closes",
+  "footerFile": "Enter opens · Ctrl+Enter shows it in its folder · Esc closes",
+  "setupTitle": "History isn't set up on this PC yet",
+  "setupHint": "Setup installs a local Postgres database, saves your browser history to it every 15 minutes, and can bring your apps back after a reboot. It asks before each step.",
+  "footerSetup": "Enter starts setup · Esc closes",
+  "open": "Open",
+  "showInFolder": "Show in folder"
+}

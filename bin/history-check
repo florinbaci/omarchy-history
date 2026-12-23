@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# History heartbeat, started at login from Hyprland autostart (independent of the
+# systemd timer it watches). Every 6 h: if nothing was saved for 2 days, or the
+# database can't be reached, show ONE notification saying what and why.
+here=$(dirname "$(readlink -f "$0")")
+sleep 180
+while true; do
+  out=$("$here/hist" --status 2>&1); rc=$?
+  if [ $rc -ne 0 ]; then
+    notify-send -u critical -a "History" "History is not being saved" \
+      "$(echo "$out" | tail -2)
+Browsers drop history after about 90 days. Check: hist --status"
+  fi
+  sleep 21600
+done

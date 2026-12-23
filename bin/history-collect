@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+"""history-collect: browser history -> the History database.
+
+Run every 15 min by history-collect.timer. For each browser profile found
+(Chrome, Brave, Chromium, Vivaldi, Edge, Firefox), copies its history file,
+reads the visits newer than the last one already saved, and upserts them.
+Browsers keep about 90 days, so a missed run is caught up on the next one.
+Then fetches the description of a few new YouTube videos (yt-dlp, metadata
+only, if installed). Every run writes a row to `run`: the heartbeat that
+`hist --status` and history-check read.
+"""
+import csv, glob, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile
+from datetime import datetime, timezone, timedelta
+from urllib.parse import urlsplit, parse_qs, urlunsplit
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "lib"))
+from historydb import psql, settings, DbError, NotSetUp  # noqa: E402
+
+HOME = os.path.expanduser("~")
+CHROMIUM_FAMILY = {
+    "chrome": f"{HOME}/.config/google-chrome",
+    "brave": f"{HOME}/.config/BraveSoftware/Brave-Browser",
+    "chromium": f"{HOME}/.config/chromium",
+    "vivaldi": f"{HOME}/.config/vivaldi",
+    "edge": f"{HOME}/.config/microsoft-edge",
+}
+FIREFOX_ROOTS = [f"{HOME}/.mozilla/firefox", f"{HOME}/.config/mozilla/firefox"]
+EPOCH_1601 = datetime(1601, 1, 1, tzinfo=timezone.utc)
+EPOCH_1970 = datetime(1970, 1, 1, tzinfo=timezone.utc)
+SKIP_SCHEMES = ("chrome", "brave", "chrome-extension", "about", "data", "blob",
+                "devtools", "view-source", "javascript", "moz-extension", "edge", "vivaldi")
+# Firefox visit types that are not a page the person landed on:
+# 4 embed, 5/6 redirects, 7 download, 8 framed link.
+FIREFOX_SKIP_TYPES = (4, 5, 6, 7, 8)
+
+
+def history_sources():
+    """-> [(source_name, kind, path)]. The Default profile keeps the bare
+    browser name ("brave"); others are "brave/Profile 1"."""
+    out = []
+    for name, root in CHROMIUM_FAMILY.items():
+        for hist in sorted(glob.glob(f"{root}/*/History")):
+            profile = os.path.basename(os.path.dirname(hist))
+            if profile in ("System Profile", "Guest Profile"):
+                continue
+            out.append((name if profile == "Default" else f"{name}/{profile}", "chromium", hist))
+    for root in FIREFOX_ROOTS:
+        for places in sorted(glob.glob(f"{root}/*/places.sqlite")):
+            profile = os.path.basename(os.path.dirname(places))
+            out.append((f"firefox/{profile}", "firefox", places))
+    return out
+
+
+def snapshot_copy(path, td):
+    """Copy a live SQLite file (and its WAL/journal) so the browser's lock
+    doesn't matter and recent writes are included."""
+    dst = os.path.join(td, os.path.basename(path))
+    shutil.copy2(path, dst)
+    for suffix in ("-wal", "-journal"):
+        if os.path.exists(path + suffix):
+            shutil.copy2(path + suffix, dst + suffix)
+    return dst
+
+
+def copy_block(table: str, cols: list[str], rows: list[list]) -> str:
+    """psql script fragment: COPY rows into a temp table, CSV-escaped."""
+    buf = io.StringIO()
+    # psql ends inline COPY data at a line that is exactly "\.", whatever the
+    # quoting: give such a line (possible in a YouTube description) a space.
+    # force_null turns the quoted "" of a missing value back into NULL.
+    def clean(v):
+        if v is None:
+            return ""
+        v = str(v).replace("\r", "")
+        return re.sub(r"(?m)^\\\.$", " \\\\.", v)
+    w = csv.writer(buf, lineterminator="\n", quoting=csv.QUOTE_ALL)
+    for row in rows:
+        w.writerow([clean(v) for v in row])
+    cl = ", ".join(cols)
+    return (f"copy {table} ({cl}) from stdin with (format csv, force_null ({cl}));\n"
+            f"{buf.getvalue()}\\.\n")
+
+
+def chrome_time(us: int) -> datetime:
+    return EPOCH_1601 + timedelta(microseconds=us)
+
+
+YT_HOSTS = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
+
+
+def normalise(url: str):
+    """-> (key, url_to_open, kind) or None to skip."""
+    try:
+        u = urlsplit(url)
+    except ValueError:
+        return None
+    if not u.scheme or u.scheme in SKIP_SCHEMES:
+        return None
+    host = (u.hostname or "").lower()
+    if host.endswith(".claudeusercontent.com"):   # artifact iframe, not reopenable
+        return None
+    vid = None
+    if host in YT_HOSTS:
+        if u.path == "/watch":
+            vid = parse_qs(u.query).get("v", [None])[0]
+        elif u.path.startswith(("/shorts/", "/live/")):
+            vid = u.path.split("/")[2] or None
+    elif host == "youtu.be":
+        vid = u.path.lstrip("/").split("/")[0] or None
+    if vid and re.fullmatch(r"[\w-]{6,20}", vid):
+        return f"yt:{vid}", f"https://www.youtube.com/watch?v={vid}", "youtube"
+    if host == "claude.ai":
+        m = re.match(r"^/(?:public/)?artifacts?/([\w-]+)", u.path)
+        if m:
+            clean = urlunsplit((u.scheme, u.netloc, u.path, "", ""))
+            return f"artifact:{m.group(1)}", clean, "artifact"
+    clean = urlunsplit((u.scheme, u.netloc, u.path, u.query, ""))
+    return clean, clean, "web"
+
+
+def clean_title(title: str, kind: str) -> str:
+    t = (title or "").strip()
+    t = re.sub(r"^\(\d+\+?\)\s*", "", t)            # "(3) Title" unread counters
+    if kind == "youtube":
+        t = re.sub(r"\s*-\s*YouTube$", "", t)
+    return t
+
+
+def read_visits(kind, snap, after_id):
+    """-> rows (visit_id, url, title, datetime, duration_s or None)."""
+    db = sqlite3.connect(snap)
+    try:
+        if kind == "chromium":
+            # Only the final page of a redirect chain (CHAIN_END flag), so
+            # redirect hops and login bounces don't show up as "visits".
+            q = """select v.id, u.url, u.title, v.visit_time, v.visit_duration
+                   from visits v join urls u on u.id = v.url
+                   where v.id > ? and (v.transition & 0x20000000) != 0 order by v.id"""
+            for vid, url, title, vt, dur in db.execute(q, (after_id,)):
+                yield vid, url, title, chrome_time(vt), (round(dur / 1e6, 1) if dur else None)
+        else:
+            q = f"""select v.id, p.url, p.title, v.visit_date
+                    from moz_historyvisits v join moz_places p on p.id = v.place_id
+                    where v.id > ? and v.visit_type not in {FIREFOX_SKIP_TYPES} order by v.id"""
+            for vid, url, title, vd in db.execute(q, (after_id,)):
+                yield vid, url, title, EPOCH_1970 + timedelta(microseconds=vd or 0), None
+    finally:
+        db.close()
+
+
+def collect(last_ids: dict[str, int]) -> int:
+    page_rows, visit_rows = {}, []
+    for source, kind_, path in history_sources():
+        with tempfile.TemporaryDirectory() as td:
+            try:
+                snap = snapshot_copy(path, td)
+                visits = list(read_visits(kind_, snap, last_ids.get(source, 0)))
+            except (OSError, sqlite3.Error) as e:
+                print(f"skipped {source}: {e}", file=sys.stderr)
+                continue
+            for vid, url, title, at, dur in visits:
+                n = normalise(url)
+                if not n:
+                    continue
+                key, open_url, kind = n
+                t = clean_title(title, kind)
+                p = page_rows.get(key)
+                if p is None:
+                    page_rows[key] = [key, open_url, kind, t, at, at]
+                else:
+                    if t and at >= p[5]:
+                        p[3] = t
+                    p[4] = min(p[4], at)
+                    p[5] = max(p[5], at)
+                visit_rows.append([source, vid, key, at.isoformat(), dur])
+    if not visit_rows:
+        return 0
+    rows = [[k, u, kind, t or None, f.isoformat(), l.isoformat()]
+            for k, u, kind, t, f, l in page_rows.values()]
+    script = (
+        "begin;\n"
+        "create temp table sp (key text, url text, kind text, title text,"
+        " first_seen timestamptz, last_seen timestamptz) on commit drop;\n"
+        "create temp table sv (source text, src_id bigint, key text,"
+        " visited_at timestamptz, duration_s real) on commit drop;\n"
+        + copy_block("sp", ["key", "url", "kind", "title", "first_seen", "last_seen"], rows)
+        + copy_block("sv", ["source", "src_id", "key", "visited_at", "duration_s"], visit_rows)
+        + """
+insert into page as p (key, url, kind, title, first_seen, last_seen)
+  select key, url, kind, title, first_seen, last_seen from sp
+on conflict (key) do update set
+  first_seen = least(p.first_seen, excluded.first_seen),
+  last_seen  = greatest(p.last_seen, excluded.last_seen),
+  title = case when p.kind = 'youtube' and p.enriched_at is not null
+                    and p.enrich_error is null then p.title
+               when excluded.title is not null and excluded.last_seen >= p.last_seen
+                    then excluded.title
+               else coalesce(p.title, excluded.title) end;
+with ins as (
+  insert into visit (source, src_id, key, visited_at, duration_s)
+    select source, src_id, key, visited_at, duration_s from sv
+  on conflict do nothing returning key)
+update page p set visits = p.visits + c.n
+  from (select key, count(*) n from ins group by key) c where p.key = c.key;
+commit;
+""")
+    psql(script)
+    return len(visit_rows)
+
+
+def enrich() -> int:
+    if not shutil.which("yt-dlp"):
+        return 0
+    per_run = int(settings().get("HISTORY_ENRICH_PER_RUN", "20") or 0)
+    if per_run <= 0:
+        return 0
+    keys = [l for l in psql(
+        "select key from page where kind = 'youtube' and enriched_at is null "
+        f"order by last_seen desc limit {per_run};").splitlines() if l]
+    rows = []
+    for key in keys:
+        vid = key[3:]
+        try:
+            r = subprocess.run(
+                ["yt-dlp", "-j", "--skip-download", "--no-warnings", "--no-playlist",
+                 f"https://www.youtube.com/watch?v={vid}"],
+                capture_output=True, text=True, timeout=90)
+            if r.returncode == 0:
+                j = json.loads(r.stdout)
+                rows.append([key, j.get("title"), j.get("channel") or j.get("uploader"),
+                             j.get("description"), None])
+            else:
+                err = (r.stderr.strip().splitlines() or ["yt-dlp failed"])[-1][:300]
+                rows.append([key, None, None, None, err])
+        except Exception as e:  # timeout, bad json
+            rows.append([key, None, None, None, f"{type(e).__name__}: {e}"[:300]])
+    if rows:
+        psql("begin;\ncreate temp table se (key text, title text, channel text,"
+             " description text, err text) on commit drop;\n"
+             + copy_block("se", ["key", "title", "channel", "description", "err"], rows)
+             + """
+update page p set
+  title = coalesce(se.title, p.title), channel = se.channel,
+  description = se.description, enrich_error = se.err, enriched_at = now()
+from se where p.key = se.key;
+commit;
+""")
+    return sum(1 for r in rows if r[4] is None)
+
+
+def main():
+    host = socket.gethostname()
+    new = enriched = 0
+    try:
+        last = {}
+        for line in psql("select source, max(src_id) from visit group by source;").splitlines():
+            if line:
+                s, m = line.split("\t")
+                last[s] = int(m)
+        new = collect(last)
+        if "--no-enrich" not in sys.argv:
+            enriched = enrich()
+        psql(f"insert into run (host, new_visits, enriched, ok) values "
+             f"('{host}', {new}, {enriched}, true);")
+        print(f"ok: {new} new visits, {enriched} videos described")
+    except NotSetUp as e:
+        print(f"{e}: run install.sh", file=sys.stderr)
+        sys.exit(1)
+    except Exception as e:
+        print(f"FAILED: {e}", file=sys.stderr)
+        try:
+            note = str(e).replace("'", "''")[:500]
+            psql(f"insert into run (host, new_visits, enriched, ok, note) values "
+                 f"('{host}', {new}, {enriched}, false, '{note}');")
+        except Exception:
+            pass
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
