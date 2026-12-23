@@ -8,6 +8,14 @@ video", and press Enter to reopen it.
 Optionally, it also brings your apps back on their workspaces and screens after
 a reboot.
 
+![History searching for "z_offset": a web page and files that contain the word, with the matching line](preview.png)
+
+| Pages you visited | Folders you saved work in |
+|---|---|
+| ![Searching "sovol pdf": shop pages and printer pages, newest first](screenshots/web-history.png) | ![Searching "propeller": the folders where propeller models were saved](screenshots/work-folders.png) |
+
+*Folder paths and a few personal results are blurred in these screenshots.*
+
 ## Features
 
 - **Search by description, not exact words.** Fuzzy matching across titles,
