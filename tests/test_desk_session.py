@@ -68,7 +68,7 @@ class LaunchCommand(unittest.TestCase):
         # 12-23: the saved argv was the prewarm process's, as one string with --no-startup-window.
         a = {"class": "brave-browser", "cwd": "/", "argv": [
             "/opt/brave-bin/brave --ozone-platform=wayland --no-startup-window --keep-alive-for-test"]}
-        self.assertEqual(ds.launch_argv(a), ["brave"])
+        self.assertEqual(ds.launch_argv(a), ["brave", "--restore-last-session"])
 
     def test_one_string_cmdline_is_split(self):
         a = {"class": "mpv", "cwd": "/", "argv": ["/usr/bin/mpv --fs film.mkv"]}

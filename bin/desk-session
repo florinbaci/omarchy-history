@@ -40,7 +40,9 @@ SKIP_CLASSES = set()
 # Their argv is often one string (Chromium rewrites its cmdline), and the window
 # may belong to Omarchy's hidden prewarm process (--no-startup-window), whose argv
 # replayed opens nothing. The plain command reads ~/.config/<name>-flags.conf and,
-# when the prewarm process is running, opens a window in it.
+# when the prewarm process is running, opens a window in it. --restore-last-session
+# because a window opened into that hidden process otherwise starts with a New Tab
+# even when "Continue where you left off" is set (tested 2026-12-23 with Brave).
 BROWSER_CMDS = {"brave-browser": "brave", "chromium": "chromium", "google-chrome": "google-chrome-stable",
                 "vivaldi-stable": "vivaldi-stable", "microsoft-edge": "microsoft-edge-stable"}
 
@@ -198,7 +200,7 @@ def plan(snap):
 
 def launch_argv(a):
     if a["class"] in BROWSER_CMDS:
-        return [BROWSER_CMDS[a["class"]]]
+        return [BROWSER_CMDS[a["class"]], "--restore-last-session"]
     argv = list(a["argv"])
     if len(argv) == 1 and " " in argv[0] and not os.path.exists(argv[0]):
         try:
