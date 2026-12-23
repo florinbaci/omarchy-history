@@ -38,6 +38,8 @@ a reboot.
   workspace and screen, and at login starts each app again in that order.
   Browsers reopen their own tabs, and a terminal running herdr, tmux, btop, yazi or nvim
   gets it back. It works with [Filmstrip](https://github.com/florinbaci/omarchy-filmstrip).
+- **Paste to search:** Ctrl+V (or Shift+Insert) pastes copied text into the search box,
+  as one line.
 - **Terminal too:** `hist <words>` (fzf picker), `hist --status`.
 
 ## Install

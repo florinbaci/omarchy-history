@@ -191,6 +191,19 @@ Item {
     return parts.join("  ·  ")
   }
 
+  // Paste: text only, one line (newlines and tabs become spaces), at most 300 characters.
+  Process {
+    id: pasteReader
+    command: ["wl-paste", "--no-newline", "--type", "text"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        var t = String(this.text || "").replace(/[\u0000-\u001f\u007f]+/g, " ").replace(/\s+/g, " ")
+        if (!root.filterText) t = t.replace(/^\s+/, "")
+        if (t.trim()) root.setFilter((root.filterText + t).slice(0, 300))
+      }
+    }
+  }
+
   Timer {
     id: debounce
     interval: 180
@@ -253,6 +266,10 @@ Item {
           } else if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
             if (root.needsSetup) root.runInstaller()
             else root.activateIndex(root.selectedIndex, !!(event.modifiers & Qt.ControlModifier))
+            event.accepted = true
+          } else if ((event.key === Qt.Key_V && (event.modifiers & Qt.ControlModifier) && !(event.modifiers & (Qt.AltModifier | Qt.MetaModifier)))
+                     || (event.key === Qt.Key_Insert && (event.modifiers & Qt.ShiftModifier))) {
+            if (!pasteReader.running) pasteReader.running = true   // Ctrl+V, Ctrl+Shift+V, Shift+Insert
             event.accepted = true
           } else if (event.text && event.text.length === 1 && event.text.charCodeAt(0) >= 32 && event.text.charCodeAt(0) !== 127) {
             root.setFilter(root.filterText + event.text); event.accepted = true
