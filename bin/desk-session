@@ -36,6 +36,13 @@ LATE_S = 300              # after that, keep placing windows that turn up late
 TERMINAL_CLASSES = {"foot", "Alacritty", "kitty", "com.mitchellh.ghostty"}
 INNER_ALLOW = {"herdr", "tmux", "btop", "yazi", "nvim", "lazygit", "htop"}
 SKIP_CLASSES = set()
+# Chromium-family browsers: restart with the plain command, never the saved argv.
+# Their argv is often one string (Chromium rewrites its cmdline), and the window
+# may belong to Omarchy's hidden prewarm process (--no-startup-window), whose argv
+# replayed opens nothing. The plain command reads ~/.config/<name>-flags.conf and,
+# when the prewarm process is running, opens a window in it.
+BROWSER_CMDS = {"brave-browser": "brave", "chromium": "chromium", "google-chrome": "google-chrome-stable",
+                "vivaldi-stable": "vivaldi-stable", "microsoft-edge": "microsoft-edge-stable"}
 
 
 def log(msg):
@@ -190,7 +197,14 @@ def plan(snap):
 
 
 def launch_argv(a):
+    if a["class"] in BROWSER_CMDS:
+        return [BROWSER_CMDS[a["class"]]]
     argv = list(a["argv"])
+    if len(argv) == 1 and " " in argv[0] and not os.path.exists(argv[0]):
+        try:
+            argv = shlex.split(argv[0])     # a program that rewrote its cmdline as one string
+        except ValueError:
+            pass
     if a["class"] in TERMINAL_CLASSES and a.get("inner"):
         inner = a["inner"]
         base = os.path.basename(argv[0])

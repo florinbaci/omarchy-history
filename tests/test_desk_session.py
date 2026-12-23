@@ -61,3 +61,15 @@ class LateWindow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LaunchCommand(unittest.TestCase):
+    def test_browser_restarts_with_plain_command(self):
+        # 12-23: the saved argv was the prewarm process's, as one string with --no-startup-window.
+        a = {"class": "brave-browser", "cwd": "/", "argv": [
+            "/opt/brave-bin/brave --ozone-platform=wayland --no-startup-window --keep-alive-for-test"]}
+        self.assertEqual(ds.launch_argv(a), ["brave"])
+
+    def test_one_string_cmdline_is_split(self):
+        a = {"class": "mpv", "cwd": "/", "argv": ["/usr/bin/mpv --fs film.mkv"]}
+        self.assertEqual(ds.launch_argv(a), ["/usr/bin/mpv", "--fs", "film.mkv"])
