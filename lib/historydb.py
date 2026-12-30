@@ -13,7 +13,7 @@ DEFAULTS = {
     "HISTORY_PGUSER": os.environ.get("USER", ""),
     "HISTORY_PGDATABASE": "history",
     "HISTORY_TZ": "",
-    "HISTORY_ENRICH_PER_RUN": "20",
+    "HISTORY_ENRICH_PER_RUN": "0",  # off: nothing is sent to YouTube
 }
 
 

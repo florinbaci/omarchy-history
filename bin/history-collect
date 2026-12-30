@@ -5,8 +5,8 @@ Run every 15 min by history-collect.timer. For each browser profile found
 (Chrome, Brave, Chromium, Vivaldi, Edge, Firefox), copies its history file,
 reads the visits newer than the last one already saved, and upserts them.
 Browsers keep about 90 days, so a missed run is caught up on the next one.
-Then fetches the description of a few new YouTube videos (yt-dlp, metadata
-only, if installed). Every run writes a row to `run`: the heartbeat that
+Then, only if the user turned it on (HISTORY_ENRICH_PER_RUN above 0), sends the
+IDs of a few new YouTube videos to YouTube to fetch their descriptions (yt-dlp). Every run writes a row to `run`: the heartbeat that
 `hist --status` and history-check read.
 """
 import csv, glob, io, json, os, re, shutil, socket, sqlite3, subprocess, sys, tempfile
@@ -211,7 +211,7 @@ commit;
 def enrich() -> int:
     if not shutil.which("yt-dlp"):
         return 0
-    per_run = int(settings().get("HISTORY_ENRICH_PER_RUN", "20") or 0)
+    per_run = int(settings().get("HISTORY_ENRICH_PER_RUN", "0") or 0)
     if per_run <= 0:
         return 0
     keys = [l for l in psql(
@@ -222,7 +222,7 @@ def enrich() -> int:
         vid = key[3:]
         try:
             r = subprocess.run(
-                ["yt-dlp", "-j", "--skip-download", "--no-warnings", "--no-playlist",
+                ["yt-dlp", "--ignore-config", "-j", "--skip-download", "--no-warnings", "--no-playlist",
                  f"https://www.youtube.com/watch?v={vid}"],
                 capture_output=True, text=True, timeout=90)
             if r.returncode == 0:
